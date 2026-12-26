@@ -55,6 +55,7 @@ from sglang_omni.proto import OmniRequest, StagePayload
 from sglang_omni.scheduling.bootstrap import create_sglang_infrastructure
 from sglang_omni.scheduling.generation_batch_policy import (
     build_generation_batch_overrides,
+    supports_full_prefill_graph,
 )
 from sglang_omni.scheduling.sglang_backend.server_args_builder import (
     build_sglang_server_args,
@@ -1536,6 +1537,12 @@ def test_prefill_embeddings_preserve_graph_admission() -> None:
 def check_local_prefill_graph_replay(model_path: str) -> None:
     # note (Zhang Yiyang): The parent's distributed store may still own its port.
     os.environ["MASTER_PORT"] = str(claim_tcp_port())
+    if supports_full_prefill_graph("trtllm_mha"):
+        attention_backend = "trtllm_mha"
+    elif torch.cuda.get_device_capability()[0] == 9:
+        attention_backend = "fa3"
+    else:
+        attention_backend = "flashinfer"
     server_args = build_sglang_server_args(
         model_path,
         context_length=256,
@@ -1544,7 +1551,7 @@ def check_local_prefill_graph_replay(model_path: str) -> None:
         max_prefill_tokens=PREFILL_GRAPH_TEST_TOKENS,
         enable_torch_compile=False,
         dtype="bfloat16",
-        attention_backend="fa3",
+        attention_backend=attention_backend,
         cuda_graph_config=CudaGraphConfig(
             decode=PhaseConfig(backend="disabled"),
             prefill=PhaseConfig(
@@ -1635,7 +1642,7 @@ def test_local_full_prefill_graph_replay_matches_eager(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("Full prefill with FA3 requires a Hopper or newer CUDA GPU")
+        pytest.skip("Full prefill test requires a Hopper or newer CUDA GPU")
     else:
         pass
     try:

@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.cuda_graph_hook import (
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
+from sglang.srt.runtime_context import override_platform
 from typing_extensions import TypedDict, Unpack
 
 from sglang_omni.scheduling.generation_batch_policy import (
@@ -698,18 +699,46 @@ def test_builder_wires_payload_slot_and_attestation(monkeypatch) -> None:
         )
     assert len(attest_calls) == attests
 
-    # note (Yuanfan Chen): MOSS-TTS Local refused to start on a B200, whose
-    # trtllm_mha default cannot capture its full default; it now prefills eagerly.
     class FullOnlyBuilder(FullBuilder):
         supports_breakable_prefill_cuda_graph = False
 
-    FullOnlyBuilder().build(
-        "model", server_args_overrides={"attention_backend": "trtllm_mha"}
+    # note (BBuf): MOSS-TTS Local can only use a full graph or eager prefill.
+    metadata = (
+        "sglang.srt.layers.attention.trtllm_mha_backend."
+        "TRTLLMHAAttnBackend._prefill_graph_metadata"
     )
+    with override_platform(is_sm100=True):
+        monkeypatch.delattr(metadata, raising=False)
+        FullOnlyBuilder().build(
+            "model", server_args_overrides={"attention_backend": "trtllm_mha"}
+        )
+        assert infra_prefill_backends[-1] == "disabled"
+        assert "enable_prefill_input_embeds" not in infra_kwargs_seen[-1]
+        assert len(attest_calls) == attests
 
-    assert infra_prefill_backends[-1] == "disabled"
-    assert "enable_prefill_input_embeds" not in infra_kwargs_seen[-1]
-    assert len(attest_calls) == attests
+        with pytest.raises(ValueError, match="cuda_graph_backend_prefill='disabled'"):
+            FullOnlyBuilder().build(
+                "model",
+                server_args_overrides={
+                    "cuda_graph_backend_prefill": "full",
+                    "attention_backend": "trtllm_mha",
+                },
+            )
+
+        monkeypatch.setattr(metadata, None, raising=False)
+        FullOnlyBuilder().build(
+            "model", server_args_overrides={"attention_backend": "trtllm_mha"}
+        )
+        assert infra_prefill_backends[-1] == "full"
+        assert infra_kwargs_seen[-1]["enable_prefill_input_embeds"] is True
+        assert len(attest_calls) == attests + 1
+        assert attest_calls[-1][1] is False
+
+    with override_platform(is_sm100=False):
+        FullBuilder().build(
+            "model", server_args_overrides={"prefill_attention_backend": "trtllm_mha"}
+        )
+        assert infra_prefill_backends[-1] == "breakable"
 
 
 def test_builder_rejects_breakable_without_model_opt_in(monkeypatch) -> None:

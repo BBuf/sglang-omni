@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from importlib import import_module
 from numbers import Integral
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+from sglang.srt.runtime_context import get_platform
 from typing_extensions import TypedDict, Unpack
 
 if TYPE_CHECKING:
@@ -39,6 +41,17 @@ _PREFILL_PADDING_FACTOR = 2
 FULL_PREFILL_ATTENTION_BACKENDS = frozenset({"fa3", "fa4", "flashinfer"})
 
 
+def supports_full_prefill_graph(attention_backend: str | None) -> bool:
+    if attention_backend != "trtllm_mha":
+        return attention_backend in FULL_PREFILL_ATTENTION_BACKENDS
+    elif not get_platform().is_sm100:
+        return False
+    else:
+        # note (BBuf): The pinned TRTLLM-GEN backend lacks the dedicated EXTEND metadata needed for prefill replay.
+        backend = import_module("sglang.srt.layers.attention.trtllm_mha_backend")
+        return "_prefill_graph_metadata" in vars(backend.TRTLLMHAAttnBackend)
+
+
 def prefill_graph_fallback(
     server_args: ServerArgs, model_name: str, *, supports_breakable: bool
 ) -> CudaGraphBackend | None:
@@ -46,7 +59,7 @@ def prefill_graph_fallback(
     capture: breakable where the model adopted that contract, else eager; None if
     it can capture it."""
     attention_backend = attention_backends_of(resolved_view(server_args))[0]
-    if attention_backend in FULL_PREFILL_ATTENTION_BACKENDS:
+    if supports_full_prefill_graph(attention_backend):
         return None
     else:
         pass
@@ -514,12 +527,11 @@ def validate_prefill_graph_policy(
         pass
     if backend == CudaGraphBackend.FULL:
         attention_backend = attention_backends_of(cfg)[0]
-        if attention_backend not in FULL_PREFILL_ATTENTION_BACKENDS:
-            supported = ", ".join(sorted(FULL_PREFILL_ATTENTION_BACKENDS))
+        if not supports_full_prefill_graph(attention_backend):
             errors.append(
-                "full prefill CUDA graphs need a prefill attention backend in "
-                f"({supported}), got {attention_backend!r}; set "
-                "cuda_graph_backend_prefill='breakable'"
+                "full prefill CUDA graphs need a prefill attention backend "
+                f"with full graph support on this device, got {attention_backend!r}. "
+                "Set cuda_graph_backend_prefill='disabled' to prefill eagerly."
             )
             return
         else:
